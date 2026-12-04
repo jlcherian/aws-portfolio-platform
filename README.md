@@ -6,7 +6,8 @@ A highly available, containerized web application on AWS, built entirely with Te
 
 - **VPC** across 2 Availability Zones, with public and private subnets
 - **Internet gateway** for public traffic and a **NAT gateway** so private resources can reach out without being reachable
-- **Application Load Balancer** in the public subnets, the only internet-facing entry point
+- **Custom domain and HTTPS**: `app.cloudpfbuildguide.click` in Route 53, with a free ACM certificate validated through DNS
+- **Application Load Balancer** in the public subnets, the only internet-facing entry point. It serves HTTPS (TLS 1.2 and 1.3) on port 443 and redirects HTTP on port 80 to HTTPS
 - **ECS Fargate service** running the app as containers (min 2, max 4) in the private subnets, scaling on CPU, with automatic rollback of failed deploys
 - **ECR repository** for the app's Docker images, with vulnerability scanning on every push and a lifecycle policy that keeps the last 10 images
 - **Auto Scaling group** of EC2 web servers (Phase 1), still built but no longer receiving traffic now that ECS handles it
@@ -17,8 +18,11 @@ A highly available, containerized web application on AWS, built entirely with Te
 
     Internet
        |
+    [ Route 53 ]                 app.cloudpfbuildguide.click → alias record → ALB
+       |
     [ ALB ]                      public subnets (us-east-1a, us-east-1b)
-       |  listener rule: all paths → ECS target group
+       |  port 80: 301 redirect to HTTPS
+       |  port 443: TLS with the ACM certificate, then listener rule: all paths → ECS target group
        |
     [ Fargate task ] [ Fargate task ]   private subnets, ECS service, autoscaling 2-4
        |
@@ -35,6 +39,7 @@ A highly available, containerized web application on AWS, built entirely with Te
 | `app/` | Flask app and its Dockerfile |
 | `modules/network` | VPC, subnets, gateways, route tables |
 | `modules/compute` | ALB, launch template, Auto Scaling group |
+| `modules/certificate` | Looks up the Route 53 hosted zone, requests the ACM certificate, and validates it through DNS |
 | `modules/database` | RDS MySQL, subnet group, security group |
 | `modules/ecs` | ECS cluster, task definition, service, target group, autoscaling, IAM roles, logs |
 | `envs/dev` | Wires the modules together for the dev environment |
@@ -54,6 +59,14 @@ A highly available, containerized web application on AWS, built entirely with Te
 **Phase 3:** a deliberately broken deploy. The new containers crashed on startup, the ECS deployment circuit breaker stopped the rollout and rolled back automatically, and the site stayed up the whole time:
 
 ![ECS events showing the failed deployment and successful rollback](docs/images/ecs-rollback.png)
+
+**Phase 4:** the app on its own domain over HTTPS, with a certificate verified by Amazon and the connection encrypted with TLS 1.3:
+
+![Browser page info showing the Amazon certificate and TLS 1.3](docs/images/https-certificate.png)
+
+**Phase 4:** plain HTTP is redirected to HTTPS with a 301:
+
+![curl showing a 301 redirect from HTTP to HTTPS](docs/images/http-redirect.png)
 
 ## How to deploy
 
@@ -93,6 +106,17 @@ The Dockerfile:
 
 Terraform creates the service, then `lifecycle { ignore_changes = [task_definition, desired_count] }` hands those two settings over to the deploy pipeline and the autoscaler, so a later `terraform apply` never rolls back the app or undoes scaling.
 
+## Domain and HTTPS
+
+| Piece | Setting | Why |
+| --- | --- | --- |
+| Hosted zone | Read with a `data` block, never created by Terraform | The zone came with the domain registration, so `terraform destroy` can't delete it |
+| Certificate | ACM, DNS validation, `create_before_destroy` | Free, renews itself, and a replacement is issued before the old one is removed so HTTPS never drops |
+| Validation | Terraform writes the validation record, then waits in `aws_acm_certificate_validation` until the certificate is issued | The listener is only built once the certificate is ready |
+| HTTPS listener | Port 443, `ELBSecurityPolicy-TLS13-1-2-2021-06` | Only TLS 1.2 and 1.3 are accepted. The ALB terminates TLS, so the containers never handle certificates |
+| HTTP listener | Port 80, 301 redirect to HTTPS | Nobody is left on an unencrypted connection |
+| DNS record | Alias A record pointing at the ALB | Follows the ALB's changing IP addresses, and alias lookups are free |
+
 ## Tagging standard
 
 Every resource is tagged with:
@@ -117,7 +141,7 @@ branch → PR → Terraform Plan (fmt, validate, Checkov, plan → PR comment)
 Application:
 change in app/ → PR → merge to main
        → App deploy (pauses for approval)
-       → build image tagged with the commit SHA → push to ECR
+       → build image tagged with the commit SHA and latest → push to ECR
        → new task definition revision → ECS rolling deploy
        → wait until the service is stable (fails if ECS rolls back)
 ```
@@ -128,7 +152,9 @@ change in app/ → PR → merge to main
 | `terraform-apply.yml` | Merge to `main` touching `envs/dev/` or `modules/`, or the manual **Run workflow** button | Waits for a required reviewer, then applies (or destroys) the dev environment |
 | `app-deploy.yml` | Merge to `main` touching `app/`, or the manual **Run workflow** button | Builds and pushes the image, renders a new task definition with it, and deploys it to ECS |
 
-**Why images are tagged with the commit SHA:** every image is unique and traces back to the exact commit that built it, and rolling back means pointing ECS at an earlier tag. A moving `latest` tag would make both impossible.
+**Why each image gets two tags:** the commit SHA tag never moves, so every deploy traces back to the exact commit that built it, and rolling back means pointing ECS at an earlier SHA. The `latest` tag always points at the newest image, so a fresh `terraform apply` of the dev environment starts from an image that still exists.
+
+**Lesson learned:** after one rebuild, every task failed with `CannotPullContainerError` because the image Terraform referenced had been deleted. Docker's provenance attestations were adding three entries to ECR per push, so the keep-the-last-10 lifecycle rule expired it early. The pipeline now builds with `--provenance=false` (one entry per push), and Terraform points at `latest` instead of a fixed old tag.
 
 **Security choices**
 
@@ -145,6 +171,5 @@ change in app/ → PR → merge to main
 ## What I'd do next
 
 - Remove the Phase 1 EC2 Auto Scaling group now that ECS serves all traffic
-- Add HTTPS with an ACM certificate and redirect HTTP to HTTPS
 - Switch Fargate to ARM (Graviton) for about 20% lower cost, building the image for `linux/arm64`
 - Scope the pipeline role down from `AdministratorAccess`
