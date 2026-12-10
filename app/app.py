@@ -12,3 +12,7 @@ def home():
 @app.get("/health")
 def health():
     return jsonify(status="ok")
+    
+@app.get("/crash")
+def crash():
+    return "Something broke (on purpose)", 500

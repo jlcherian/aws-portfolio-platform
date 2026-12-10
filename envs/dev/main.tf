@@ -37,6 +37,14 @@ module "ecs" {
   image              = "558158825841.dkr.ecr.us-east-1.amazonaws.com/portfolio-app:latest"
 }
 
+module "monitoring" {
+  source         = "../../modules/monitoring"
+  name           = "portfolio-dev"
+  alb_arn_suffix = module.compute.alb_arn_suffix
+  cluster_name   = module.ecs.cluster_name
+  service_name   = module.ecs.service_name
+}
+
 resource "aws_route53_record" "app" {
   zone_id = module.certificate.zone_id
   name    = "app.cloudpfbuildguide.click"
